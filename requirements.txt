@@ -1,0 +1,7 @@
+functions-framework==3.*
+requests
+google-cloud-firestore
+# Google removed the vertexai.generative_models module from SDK releases after
+# 24 June 2026. main.py still imports it, so keep this pinned below 2.0.0
+# until we migrate the bot to the google-genai SDK.
+google-cloud-aiplatform
