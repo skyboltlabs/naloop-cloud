@@ -7,7 +7,7 @@ import functions_framework
 import requests
 from google import genai
 from google.cloud import firestore
-from google.genai.types import Content, GenerateContentConfig, Part
+from google.genai.types import Content, GenerateContentConfig, HttpOptions, Part
 
 # How long a customer can go quiet before we treat their next message as a
 # fresh conversation (and let the bot greet again).
@@ -47,9 +47,16 @@ ESCALATION_SCHEMA = GenerateContentConfig(
 
 # ---------- Setup (runs once per cold start) ----------
 PROJECT_ID = os.environ.get("GCP_PROJECT")
-GEMINI_LOCATION = os.environ.get("GEMINI_LOCATION", "us-central1")
+GEMINI_LOCATION = os.environ.get("GEMINI_LOCATION", "us")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
-gemini = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
+gemini_endpoint = (
+    f"https://aiplatform.{GEMINI_LOCATION}.rep.googleapis.com"
+    if GEMINI_LOCATION in ("us", "eu") else None
+)
+gemini = genai.Client(
+    vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION,
+    http_options=HttpOptions(api_version="v1", base_url=gemini_endpoint),
+)
 
 db = firestore.Client(project=PROJECT_ID)
 
