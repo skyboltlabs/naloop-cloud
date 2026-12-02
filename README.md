@@ -13,3 +13,9 @@ gcloud run deploy whatsapp-webhook --source . --project naloop --region us-centr
 ```
 
 Verify startup, a rejected verification challenge, a valid signed event and a Gemini reply on a dedicated test number. Promote only after reviewing the results. Leave repository-triggered deployment disconnected until the trigger uses this source root and the same container entrypoint.
+
+## Managed pilot bridge
+
+Run `python /app/bridge_worker.py publish` and `python /app/bridge_worker.py deliver` as separate one-pass Cloud Run jobs. Both use `GCP_PROJECT` and `BRIDGE_SUPABASE_PROJECT`. The publisher also needs `DEMO_PHONE_NUMBER_ID` and `FIRESTORE_KNOWLEDGE_SIGNING_SECRET`. The delivery job needs `FIRESTORE_INBOX_SIGNING_SECRET`. Bind each secret only to the matching job identity.
+
+The webhook feature switch `MANAGED_BRIDGE_ENABLED` defaults off. Before enabling it for a pilot, verify both jobs with synthetic data and publish the approved snapshot for an operator-verified non-demo connection. The managed webhook stores inbound metadata before replying and captures the Meta message ID after acceptance. Review provider-accepted sends with a failed outbox write before relying on outbound counts. The current code reports those failures without sending a second WhatsApp reply.
