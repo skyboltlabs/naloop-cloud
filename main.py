@@ -1,11 +1,13 @@
 import os
 import time
 import json
+import hashlib
+import hmac
 import functions_framework
 import requests
-import vertexai
+from google import genai
 from google.cloud import firestore
-from vertexai.generative_models import GenerativeModel, Content, Part, GenerationConfig
+from google.genai.types import Content, GenerateContentConfig, Part
 
 # How long a customer can go quiet before we treat their next message as a
 # fresh conversation (and let the bot greet again).
@@ -13,7 +15,7 @@ SESSION_TIMEOUT_SECONDS = 6 * 60 * 60  # 6 hours
 
 # Forces Gemini to return a small structured object each turn instead of
 # free text, so we can programmatically detect when it wants a human.
-ESCALATION_SCHEMA = GenerationConfig(
+ESCALATION_SCHEMA = GenerateContentConfig(
     response_mime_type="application/json",
     response_schema={
         "type": "OBJECT",
@@ -47,12 +49,13 @@ ESCALATION_SCHEMA = GenerationConfig(
 PROJECT_ID = os.environ.get("GCP_PROJECT")
 GEMINI_LOCATION = os.environ.get("GEMINI_LOCATION", "us-central1")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash")
-vertexai.init(project=PROJECT_ID, location=GEMINI_LOCATION)
+gemini = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
 
 db = firestore.Client(project=PROJECT_ID)
 
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_ACCESS_TOKEN")
-VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "skyboltlabstoken")
+VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN")
+META_APP_SECRET = os.environ.get("META_APP_SECRET")
 
 # --- Demo mode config ---
 # The one number you carry into walk-ins. Demo commands only ever work on
@@ -237,7 +240,7 @@ def get_model_for_number(phone_number_id: str):
     client_data = doc.to_dict()
     prompt = build_system_prompt(client_data)
 
-    model = GenerativeModel(GEMINI_MODEL, system_instruction=[prompt])
+    model = ESCALATION_SCHEMA.model_copy(update={"system_instruction": prompt})
     _model_cache[phone_number_id] = (model, client_data)
     return model, client_data
 
@@ -451,7 +454,7 @@ def load_conversation_history(phone_number_id: str, customer_phone: str):
 
     raw_history = data.get("history", [])
     return [
-        Content(role=item["role"], parts=[Part.from_text(item["text"])])
+        Content(role=item["role"], parts=[Part.from_text(text=item["text"])])
         for item in raw_history
     ]
 
@@ -586,14 +589,23 @@ def whatsapp_webhook(request):
         token = request.args.get("hub.verify_token")
         challenge = request.args.get("hub.challenge")
 
-        if mode == "subscribe" and token == VERIFY_TOKEN:
+        if mode == "subscribe" and VERIFY_TOKEN and token == VERIFY_TOKEN:
             print("Meta verification successful.")
             return challenge, 200
         return "Forbidden", 403
 
     elif request.method == "POST":
-        payload = request.get_json()
-        print(f"Received Webhook Payload: {payload}")
+        if not META_APP_SECRET:
+            return "Webhook authentication unavailable", 503
+        signature = request.headers.get("X-Hub-Signature-256", "")
+        expected = "sha256=" + hmac.new(
+            META_APP_SECRET.encode(), request.get_data(), hashlib.sha256
+        ).hexdigest()
+        if not signature.isascii() or not hmac.compare_digest(signature, expected):
+            return "Forbidden", 403
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return "Invalid payload", 400
 
         try:
             entry = payload.get("entry", [{}])[0]
@@ -646,7 +658,7 @@ def whatsapp_webhook(request):
                 return "EVENT_RECEIVED", 200
 
             customer_text = message.get("text", {}).get("body")
-            print(f"Processing message from {customer_phone} on {phone_number_id}: '{customer_text}'")
+            print("Processing text message")
 
             # 0. Demo mode: intercept DEMO LOCK/UNLOCK/STATUS commands before
             # anything else. Only fires on DEMO_PHONE_NUMBER_ID, only from you.
@@ -682,9 +694,8 @@ def whatsapp_webhook(request):
                 #    start a chat session with that history so Gemini has
                 #    full context instead of treating this as a first message.
                 history = load_conversation_history(phone_number_id, customer_phone)
-                chat = model.start_chat(history=history)
-
-                response = chat.send_message(customer_text, generation_config=ESCALATION_SCHEMA)
+                chat = gemini.chats.create(model=GEMINI_MODEL, config=model, history=history)
+                response = chat.send_message(customer_text)
 
                 try:
                     parsed = json.loads(response.text)
@@ -702,7 +713,7 @@ def whatsapp_webhook(request):
                     lead_captured = False
                     lead_summary = ""
 
-                print(f"Gemini response generated: '{bot_reply}' (needs_human={needs_human}, lead_captured={lead_captured})")
+                print(f"Gemini response generated (needs_human={needs_human}, lead_captured={lead_captured})")
 
                 # 3. Post reply back to Meta's API
                 send_whatsapp_message(phone_number_id, customer_phone, bot_reply)
@@ -723,7 +734,7 @@ def whatsapp_webhook(request):
             except Exception as e:
                 # Never leave the customer hanging in silence if Gemini or Meta's
                 # API hiccups — send a graceful fallback and flag the owner.
-                print(f"ERROR processing message from {customer_phone}: {e}")
+                print(f"ERROR processing message: {type(e).__name__}")
                 try:
                     send_whatsapp_message(
                         phone_number_id,
