@@ -21,14 +21,30 @@ def read_managed_snapshot(db, number, waba, demo_number):
         return None
     data = doc.to_dict()
     facts = data.get("approvedFactsJson")
+    if not re.fullmatch(r"[0-9]+", waba or "") or data.get("wabaId") != waba:
+        raise InactiveManagedConnection("waba_mismatch")
+    if data.get("active") is not True:
+        raise InactiveManagedConnection("connection_inactive")
     if (
-        not re.fullmatch(r"[0-9]+", waba or "") or data.get("wabaId") != waba
-        or data.get("active") is not True
-        or not isinstance(data.get("businessId"), str)
+        not isinstance(data.get("businessId"), str)
         or type(data.get("generation")) is not int or data["generation"] < 1
         or not isinstance(facts, str) or len(facts.encode()) > 24_000
     ):
-        raise InactiveManagedConnection()
+        raise InactiveManagedConnection("invalid_snapshot")
+    blocked = data.get("billingBlocked", False)
+    if type(blocked) is not bool:
+        raise InactiveManagedConnection("invalid_billing_entitlement")
+    paid_through = data.get("paidThrough")
+    if paid_through is not None:
+        try:
+            expiry = datetime.fromisoformat(paid_through)
+            if expiry.tzinfo is None:
+                raise ValueError("Missing UTC offset")
+        except (TypeError, ValueError) as exc:
+            raise InactiveManagedConnection("invalid_billing_entitlement") from exc
+        blocked = blocked or expiry <= datetime.now(timezone.utc)
+    if blocked:
+        raise InactiveManagedConnection("billing_inactive")
     return data
 
 
@@ -58,3 +74,28 @@ def utc_timestamp(seconds=None):
     if seconds is None:
         return datetime.now(timezone.utc).isoformat()
     return datetime.fromtimestamp(int(seconds), tz=timezone.utc).isoformat()
+
+def objects_in(value):
+    if isinstance(value, list):
+        yield from (item for item in value if isinstance(item, dict))
+
+
+def process_webhook_batch(payload, process_message, report_status):
+    """Process every delivery before asking Meta to retry any transient failures."""
+    retry = False
+    for entry in objects_in(payload.get("entry")):
+        for change in objects_in(entry.get("changes")):
+            value = change.get("value")
+            if not isinstance(value, dict):
+                continue
+            for status in objects_in(value.get("statuses")):
+                report_status(status)
+            for message in objects_in(value.get("messages")):
+                try:
+                    _, status = process_message(entry.get("id"), value, message)
+                except Exception as exc:
+                    print(f"Webhook message processing interrupted: {type(exc).__name__}")
+                    retry = True
+                else:
+                    retry = retry or status >= 500
+    return retry

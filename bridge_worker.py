@@ -71,12 +71,17 @@ def publish_knowledge(db):
             encoded = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
             if len(facts) > 100 or len(encoded.encode()) > 24_000 or (not active and facts):
                 raise ValueError("Publication exceeds runtime limits")
+            billing_blocked = row.get("billing_blocked", False)
+            paid_through = row.get("paid_through")
+            if type(billing_blocked) is not bool or (paid_through is not None and not isinstance(paid_through, str)):
+                raise ValueError("Invalid billing entitlement")
             version = row["generation"]
             if type(version) is not int or version < 1:
                 raise ValueError("Invalid publication generation")
             save_snapshot(db.transaction(), db.collection("managed_clients").document(number), {
                 "businessId": workspace, "wabaId": waba, "active": active,
                 "generation": version, "approvedFactsJson": encoded,
+                "billingBlocked": billing_blocked, "paidThrough": paid_through,
             })
             knowledge_request({"action": "ack", "workspace": workspace, "generation": version})
         except Exception as exc:
