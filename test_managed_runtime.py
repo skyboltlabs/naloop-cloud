@@ -1,10 +1,10 @@
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from google.api_core.exceptions import AlreadyExists
 
-from managed_runtime import InactiveManagedConnection, enqueue_event, process_webhook_batch, read_managed_snapshot
+from managed_runtime import InactiveManagedConnection, capture_after_send, enqueue_event, process_webhook_batch, read_managed_snapshot
 
 
 class ManagedRuntimeTest(unittest.TestCase):
@@ -54,6 +54,38 @@ class ManagedRuntimeTest(unittest.TestCase):
         self.ref.create.side_effect = AlreadyExists("fixture")
         enqueue_event(*args)
         self.assertEqual(self.db.collection.return_value.document.call_args.args[0], first_id)
+
+    @patch("managed_runtime.log_capture")
+    def test_failed_outbox_write_falls_back_with_same_identity_and_still_captures_lead(self, log):
+        self.ref.create.side_effect = [TimeoutError(), None]
+        deliver = Mock(return_value=True)
+        capture_after_send(self.db, deliver, "workspace-a", "222", "111",
+                           "wamid.reply", "wamid.inbound", "5550100", "A service enquiry")
+        first, second = self.ref.create.call_args_list
+        self.assertEqual(deliver.call_args.args[0], first.args[0]["payload"].encode())
+        self.assertEqual(json.loads(deliver.call_args.args[0])["provider_event_id"], "wamid.reply")
+        self.assertEqual(json.loads(second.args[0]["payload"])["provider_event_id"], "wamid.inbound")
+        log.assert_called_once()
+        self.assertEqual(log.call_args.args[:4], ("notice", "managed_capture_fallback_confirmed", "workspace-a", "outbound"))
+
+    @patch("managed_runtime.log_capture")
+    def test_outages_are_reported_without_payload_or_contact_details(self, log):
+        self.ref.create.side_effect = TimeoutError()
+        deliver = Mock(side_effect=TimeoutError())
+        capture_after_send(self.db, deliver, "workspace-a", "222", "111",
+                           "wamid.reply", "wamid.inbound", "5550100", "Private lead summary")
+        self.assertEqual(deliver.call_count, 2)
+        for call, kind in zip(log.call_args_list, ("outbound", "lead"), strict=True):
+            self.assertEqual(call.args[:4], ("error", "managed_capture_unconfirmed", "workspace-a", kind))
+            self.assertRegex(call.args[4], r"^[0-9a-f]{64}$")
+
+    def test_successful_or_duplicate_outbox_writes_do_not_use_direct_delivery(self):
+        self.ref.create.side_effect = AlreadyExists("fixture")
+        deliver = Mock()
+        capture_after_send(self.db, deliver, "workspace-a", "222", "111",
+                           "wamid.reply", "wamid.inbound", "5550100", None)
+        deliver.assert_not_called()
+        self.ref.create.assert_called_once()
 
     def test_batch_continues_after_retry_and_processes_multiple_entries(self):
         message = Mock(side_effect=[("Retry", 503), ("EVENT_RECEIVED", 200), ("EVENT_RECEIVED", 200)])

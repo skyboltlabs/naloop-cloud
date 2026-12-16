@@ -9,7 +9,8 @@ from google import genai
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 from google.genai.types import Content, GenerateContentConfig, HttpOptions, Part
-from managed_runtime import InactiveManagedConnection, enqueue_event, process_webhook_batch, read_managed_snapshot, utc_timestamp
+from bridge_worker import inbox_delivery_confirmed, signed_request
+from managed_runtime import InactiveManagedConnection, capture_after_send, enqueue_event, process_webhook_batch, read_managed_snapshot, utc_timestamp
 
 # How long a customer can go quiet before we treat their next message as a
 # fresh conversation (and let the bot greet again).
@@ -775,15 +776,16 @@ def process_webhook_message(waba, value, message):
         reply_attempted = True
         sent_id = send_whatsapp_message(phone_number_id, customer_phone, bot_reply)
         if managed:
-            try:
-                if sent_id:
-                    enqueue_event(db, waba, phone_number_id, sent_id, "outbound", customer_phone, utc_timestamp())
-                if lead_captured and isinstance(lead_summary, str) and lead_summary.strip():
-                    enqueue_event(db, waba, phone_number_id, message_id, "lead", customer_phone,
-                                  utc_timestamp(), lead_summary.strip()[:1000])
-            except Exception as exc:
-                # Meta already accepted the reply. Do not send a second message on an outbox write failure.
-                print(f"Managed outbound event capture failed: {type(exc).__name__}")
+            inbox_secret = os.environ.get("FIRESTORE_INBOX_SIGNING_SECRET", "")
+            deliver = None
+            if len(inbox_secret) >= 32 and os.environ.get("BRIDGE_SUPABASE_PROJECT"):
+                def deliver(payload):
+                    return inbox_delivery_confirmed(
+                        signed_request("firestore-inbox", inbox_secret, payload, timeout=3)
+                    )
+            summary = lead_summary.strip()[:1000] if lead_captured and isinstance(lead_summary, str) else None
+            capture_after_send(db, deliver, managed["businessId"], waba, phone_number_id,
+                               sent_id, message_id, customer_phone, summary)
 
         # 4. Persist this turn so the next message continues the same conversation
         try:

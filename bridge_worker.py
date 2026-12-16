@@ -13,7 +13,7 @@ from google.api_core.exceptions import FailedPrecondition, NotFound
 from google.cloud import firestore
 
 
-def signed_request(path, secret, data):
+def signed_request(path, secret, data, *, timeout=10):
     project = os.environ["BRIDGE_SUPABASE_PROJECT"]
     if not re.fullmatch(r"[a-z0-9]{20}", project):
         raise ValueError("Invalid Supabase project reference")
@@ -24,7 +24,7 @@ def signed_request(path, secret, data):
         f"https://{project}.supabase.co/functions/v1/{path}", data=body,
         headers={"Content-Type": "application/json", "X-Bridge-Timestamp": stamp,
                  "X-Bridge-Signature": signature},
-        timeout=10, allow_redirects=False,
+        timeout=timeout, allow_redirects=False,
     )
 
 
@@ -90,6 +90,10 @@ def publish_knowledge(db):
     return failures
 
 
+def inbox_delivery_confirmed(response):
+    return response.status_code == 200 and type(response.json().get("applied")) is bool
+
+
 def deliver_inbox(db):
     secret = os.environ["FIRESTORE_INBOX_SIGNING_SECRET"]
     failures = 0
@@ -99,7 +103,7 @@ def deliver_inbox(db):
         try:
             body = doc.get("payload").encode()
             response = signed_request("firestore-inbox", secret, body)
-            if response.status_code == 200 and type(response.json().get("applied")) is bool:
+            if inbox_delivery_confirmed(response):
                 update = {"state": "delivered", "payload": firestore.DELETE_FIELD,
                           "finishedAt": firestore.SERVER_TIMESTAMP}
             elif response.status_code in (403, 409, 422):

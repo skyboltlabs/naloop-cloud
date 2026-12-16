@@ -48,7 +48,7 @@ def read_managed_snapshot(db, number, waba, demo_number):
     return data
 
 
-def enqueue_event(db, waba, number, provider_id, kind, contact, occurred_at, summary=None):
+def inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary=None):
     if not isinstance(provider_id, str) or not 0 < len(provider_id) <= 256:
         raise ValueError("Invalid provider identifier")
     if not re.fullmatch(r"[0-9]{1,20}", contact or ""):
@@ -61,13 +61,55 @@ def enqueue_event(db, waba, number, provider_id, kind, contact, occurred_at, sum
     }
     if summary:
         event["lead_summary"] = summary
+    return key, json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+
+
+def enqueue_event(db, waba, number, provider_id, kind, contact, occurred_at, summary=None):
+    key, payload = inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary)
+    store_event(db, key, payload)
+
+
+def store_event(db, key, payload):
     try:
         db.collection("managed_inbox_outbox").document(key).create({
-            "state": "pending", "payload": json.dumps(event, ensure_ascii=False, separators=(",", ":")),
+            "state": "pending", "payload": payload,
             "createdAt": firestore.SERVER_TIMESTAMP,
         }, timeout=5)
     except AlreadyExists:
         pass
+
+
+def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id, contact, lead_summary):
+    """Capture each post-send event independently, without retrying the WhatsApp send."""
+    occurred_at = utc_timestamp()
+    if not sent_id:
+        log_capture("error", "managed_capture_missing_provider_id", workspace, "outbound")
+    for kind, provider_id, summary in (("outbound", sent_id, None), ("lead", inbound_id, lead_summary)):
+        if not provider_id or (kind == "lead" and not summary):
+            continue
+        try:
+            key, payload = inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary)
+        except ValueError:
+            log_capture("error", "managed_capture_invalid", workspace, kind)
+            continue
+        try:
+            store_event(db, key, payload)
+        except Exception:
+            try:
+                if deliver is not None and deliver(payload.encode()):
+                    log_capture("notice", "managed_capture_fallback_confirmed", workspace, kind, key)
+                    continue
+            except Exception:
+                # The request may have committed before a timeout. Keep the same identity for review.
+                pass
+            log_capture("error", "managed_capture_unconfirmed", workspace, kind, key)
+
+
+def log_capture(severity, event, workspace, kind, correlation=None):
+    print(json.dumps({
+        "severity": severity.upper(), "event": event, "workspace_id": workspace,
+        "event_kind": kind, "correlation": correlation,
+    }), flush=True)
 
 
 def utc_timestamp(seconds=None):
