@@ -3,11 +3,14 @@ import os
 import re
 import time
 import json
+import base64
 import hashlib
 import hmac
 import functions_framework
 import requests
 from google import genai
+from google.auth import default as google_credentials
+from google.auth.transport.requests import AuthorizedSession
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 from google.genai.types import Content, GenerateContentConfig, HttpOptions, Part
@@ -72,6 +75,7 @@ MANAGED_BRIDGE_ENABLED = os.environ.get("MANAGED_BRIDGE_ENABLED") == "1"
 # Preserve the current behaviour unless operators explicitly select capture-only mode.
 MANAGED_IMMEDIATE_INBOX = os.environ.get("MANAGED_IMMEDIATE_INBOX") == "1"
 MANAGED_ONLY_PHONE_NUMBER = os.environ.get("MANAGED_ONLY_PHONE_NUMBER", "")
+MANAGED_SHARED_ENABLED = os.environ.get("MANAGED_SHARED_ENABLED") == "1"
 MANAGED_ADMIN_ENABLED = os.environ.get("MANAGED_ADMIN_ENABLED") == "1"
 MANAGED_HANDOVER_ENABLED = os.environ.get("MANAGED_HANDOVER_ENABLED") == "1"
 MANAGED_TRANSCRIPTS_ENABLED = os.environ.get("MANAGED_TRANSCRIPTS_ENABLED") == "1"
@@ -555,13 +559,40 @@ def alert_owner(phone_number_id: str, client_data: dict, customer_phone: str, cu
         print(f"Failed to alert owner for {business_name}: {e}")
 
 
+def shared_route(waba, number, sender=None, allow_admin=False):
+    if (number == DEMO_PHONE_NUMBER_ID or not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) for value in (waba, number)
+    )):
+        return None
+    result = signed_request("firestore-inbox", os.environ["FIRESTORE_INBOX_SIGNING_SECRET"], {
+        "action": "shared_route", "source_waba": waba, "source_number": number, "sender": sender,
+    }, timeout=5)
+    result.raise_for_status()
+    route = result.json()["route"]
+    if route and (route.get("allowed") is True or (allow_admin and route.get("admin_allowed") is True)):
+        return route
+    return None
+
+
+def whatsapp_token(number):
+    if not MANAGED_SHARED_ENABLED:
+        return WHATSAPP_TOKEN
+    if number == DEMO_PHONE_NUMBER_ID or not re.fullmatch(r"[0-9]{1,20}", number):
+        raise InactiveManagedConnection("invalid_shared_sender")
+    project = os.environ["GCP_PROJECT"]
+    credentials, _ = google_credentials(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    with AuthorizedSession(credentials) as session:
+        result = session.get(
+            f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/naloop-wa-token-{number}/versions/latest:access",
+            timeout=5,
+        )
+        result.raise_for_status()
+        return base64.b64decode(result.json()["payload"]["data"], validate=True).decode().strip()
+
+
 def show_typing(phone_number_id: str, message_id: str):
     """Mark the incoming message as read and show a typing bubble while we prepare a reply."""
     url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
-    headers = {
-        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
-        "Content-Type": "application/json",
-    }
     data = {
         "messaging_product": "whatsapp",
         "status": "read",
@@ -569,6 +600,7 @@ def show_typing(phone_number_id: str, message_id: str):
         "typing_indicator": {"type": "text"},
     }
     try:
+        headers = {"Authorization": f"Bearer {whatsapp_token(phone_number_id)}"}
         requests.post(url, json=data, headers=headers, timeout=5)
     except Exception as e:
         # Non-critical — never let a typing indicator failure block the actual reply
@@ -588,7 +620,7 @@ def is_duplicate_message(message_id: str) -> bool:
 def send_whatsapp_message(phone_number_id: str, to: str, body: str, timeout=None):
     url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
     headers = {
-        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Authorization": f"Bearer {whatsapp_token(phone_number_id)}",
         "Content-Type": "application/json",
     }
     data = {
@@ -678,12 +710,15 @@ def managed_dashboard_reply(request):
         return "Invalid request", 400
     if data.get("action") == "owner_alert":
         number, contact, nonce, kind = (data.get(key) for key in ("number", "contact", "nonce", "alert_kind"))
-        if (not MANAGED_ADMIN_ENABLED or not MANAGED_ONLY_PHONE_NUMBER or number != MANAGED_ONLY_PHONE_NUMBER
+        if (not MANAGED_ADMIN_ENABLED or (not MANAGED_SHARED_ENABLED and
+            (not MANAGED_ONLY_PHONE_NUMBER or number != MANAGED_ONLY_PHONE_NUMBER)) or number == DEMO_PHONE_NUMBER_ID
             or not isinstance(contact, str) or not re.fullmatch(r"[0-9]{1,20}", contact)
             or not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9-]{36}", nonce)
             or kind not in ("lead", "handoff")):
             return "Unavailable", 403
         try:
+            if MANAGED_SHARED_ENABLED and not shared_route(data.get("waba"), number):
+                return "Unavailable", 403
             if is_duplicate_message("dispatch-" + nonce):
                 return "Alert already attempted", 409
             heading = "New WhatsApp lead" if kind == "lead" else "A WhatsApp conversation needs a person"
@@ -704,6 +739,8 @@ def managed_dashboard_reply(request):
         return "Invalid request", 400
     try:
         if MANAGED_ONLY_PHONE_NUMBER and number != MANAGED_ONLY_PHONE_NUMBER:
+            return "Unavailable", 403
+        if MANAGED_SHARED_ENABLED and not shared_route(waba, number, contact):
             return "Unavailable", 403
         mode = managed_conversation_mode(waba, number, contact, conversation)
         if mode == "window_closed":
@@ -782,12 +819,21 @@ def process_webhook_message(waba, value, message):
     if MANAGED_ONLY_PHONE_NUMBER and phone_number_id != MANAGED_ONLY_PHONE_NUMBER:
         return "EVENT_RECEIVED", 200
     managed = None
+    route = None
     if MANAGED_BRIDGE_ENABLED:
         try:
+            if MANAGED_SHARED_ENABLED:
+                route = shared_route(waba, phone_number_id, customer_phone, allow_admin=True)
+                if not route:
+                    return "EVENT_RECEIVED", 200
             managed = read_managed_snapshot(db, phone_number_id, waba, DEMO_PHONE_NUMBER_ID)
+            if MANAGED_SHARED_ENABLED and (not managed or managed["businessId"] != route["workspace"]):
+                return "EVENT_RECEIVED", 200
             if managed:
                 if MANAGED_ADMIN_ENABLED and process_managed_admin_command(waba, phone_number_id, customer_phone,
                                                                           message_id, customer_text):
+                    return "EVENT_RECEIVED", 200
+                if route and route.get("allowed") is not True:
                     return "EVENT_RECEIVED", 200
                 key, payload = inbox_event(waba, phone_number_id, message_id, "inbound",
                                            customer_phone, occurred_at,
@@ -804,7 +850,7 @@ def process_webhook_message(waba, value, message):
             print(f"Managed inbound event remains unacknowledged: {type(exc).__name__}")
             return "Retry", 503
 
-    if MANAGED_ONLY_PHONE_NUMBER and not managed:
+    if (MANAGED_ONLY_PHONE_NUMBER or MANAGED_SHARED_ENABLED) and not managed:
         return "EVENT_RECEIVED", 200
 
     # Guard against Meta retrying the same webhook delivery
@@ -845,7 +891,11 @@ def process_webhook_message(waba, value, message):
         maybe_expire_demo_lock(phone_number_id)
 
     # 1. Look up which client owns this number and get their model
-    model, client_data = get_model_for_number(phone_number_id)
+    if MANAGED_SHARED_ENABLED:
+        client_data = {}
+        model = ESCALATION_SCHEMA.model_copy(update={"system_instruction": build_system_prompt(client_data)})
+    else:
+        model, client_data = get_model_for_number(phone_number_id)
     if model is None:
         print("Webhook message skipped: no client configuration")
         return "EVENT_RECEIVED", 200
@@ -855,7 +905,7 @@ def process_webhook_message(waba, value, message):
     is_owner = normalize_phone(customer_phone) == normalize_phone(
         client_data.get("escalation_contact", "")
     )
-    if is_owner and customer_text.strip().lower() in ("report", "stats", "summary"):
+    if not MANAGED_SHARED_ENABLED and is_owner and customer_text.strip().lower() in ("report", "stats", "summary"):
         summary = get_stats_summary(client_data, phone_number_id)
         send_whatsapp_message(phone_number_id, customer_phone, summary)
         return "EVENT_RECEIVED", 200
@@ -868,6 +918,7 @@ def process_webhook_message(waba, value, message):
         history = load_conversation_history(phone_number_id, customer_phone)
         if managed and MANAGED_KNOWLEDGE_ENABLED:
             customer_text_for_model = json.dumps({
+                **({"business_name": route["business_name"]} if route else {}),
                 "approved_facts": json.loads(managed["approvedFactsJson"]),
                 "customer_message": customer_text,
             }, ensure_ascii=False)
