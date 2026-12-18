@@ -71,6 +71,7 @@ MANAGED_BRIDGE_ENABLED = os.environ.get("MANAGED_BRIDGE_ENABLED") == "1"
 # Preserve the current behaviour unless operators explicitly select capture-only mode.
 MANAGED_IMMEDIATE_INBOX = os.environ.get("MANAGED_IMMEDIATE_INBOX") == "1"
 MANAGED_ONLY_PHONE_NUMBER = os.environ.get("MANAGED_ONLY_PHONE_NUMBER", "")
+MANAGED_ADMIN_ENABLED = os.environ.get("MANAGED_ADMIN_ENABLED") == "1"
 MANAGED_HANDOVER_ENABLED = os.environ.get("MANAGED_HANDOVER_ENABLED") == "1"
 MANAGED_TRANSCRIPTS_ENABLED = os.environ.get("MANAGED_TRANSCRIPTS_ENABLED") == "1"
 MANAGED_KNOWLEDGE_ENABLED = os.environ.get("MANAGED_KNOWLEDGE_ENABLED", "1") == "1"
@@ -621,6 +622,43 @@ def managed_conversation_mode(waba, number, contact, conversation=None):
     return result.json()["mode"]
 
 
+def process_managed_admin_command(waba, number, contact, message_id, customer_text):
+    command_text = (customer_text or "").strip().lower()
+    verification = command_text.startswith("verify admin")
+    code = command_text.removeprefix("verify admin").strip() if verification else None
+    if verification and not re.fullmatch(r"[a-f0-9]{32}", code):
+        return True  # Never persist a verification message.
+    if verification:
+        command = "verify"
+    elif command_text in ("status", "report", "stats", "summary"):
+        command = "status"
+    elif command_text == "admin help":
+        command = "help"
+    else:
+        return False
+    result = signed_request("firestore-inbox", os.environ["FIRESTORE_INBOX_SIGNING_SECRET"], {
+        "action": "admin_command", "source_waba": waba, "source_number": number,
+        "contact_wa_id": contact, "command": command, "verification_code": code,
+    }, timeout=4)
+    result.raise_for_status()
+    admin = result.json()["admin"]
+    if admin is None:
+        return verification
+    if is_duplicate_message(message_id):
+        return True
+    if admin.get("verified"):
+        text = "Your Naloop admin number is verified. Send STATUS for a workspace summary or ADMIN HELP for commands."
+    elif admin.get("help"):
+        text = "Naloop admin commands: STATUS, REPORT, STATS or SUMMARY for workspace counts. ADMIN HELP shows this list."
+    else:
+        text = (f"Naloop workspace summary\nChats: {admin['conversations']}\nMessages: {admin['messages']}\n"
+                f"Leads: {admin['leads']}\nAwaiting a human: {admin['awaitingHuman']}")
+    try:
+        send_whatsapp_message(number, contact, text, timeout=8)
+    except Exception as exc:
+        print(f"Managed admin reply not confirmed: {type(exc).__name__}")
+    return True
+
 def managed_dashboard_reply(request):
     secret = os.environ.get("MANAGED_REPLY_SIGNING_SECRET", "")
     if request.method != "POST" or not MANAGED_HANDOVER_ENABLED or len(secret) < 32:
@@ -638,6 +676,23 @@ def managed_dashboard_reply(request):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return "Invalid request", 400
+    if data.get("action") == "owner_alert":
+        number, contact, nonce, kind = (data.get(key) for key in ("number", "contact", "nonce", "alert_kind"))
+        if (not MANAGED_ADMIN_ENABLED or not MANAGED_ONLY_PHONE_NUMBER or number != MANAGED_ONLY_PHONE_NUMBER
+            or not isinstance(contact, str) or not re.fullmatch(r"[0-9]{1,20}", contact)
+            or not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9-]{36}", nonce)
+            or kind not in ("lead", "handoff")):
+            return "Unavailable", 403
+        try:
+            if is_duplicate_message("dispatch-" + nonce):
+                return "Alert already attempted", 409
+            heading = "New WhatsApp lead" if kind == "lead" else "A WhatsApp conversation needs a person"
+            page = "conversations" if kind == "handoff" else "leads"
+            provider = send_whatsapp_message(number, contact, f"{heading}. Open Naloop to review: https://naloop.co.za/dashboard/{page}", timeout=8)
+            return ({"providerId": provider}, 200) if provider else ("Send outcome unknown", 502)
+        except Exception as exc:
+            print(f"Managed owner WhatsApp alert not confirmed: {type(exc).__name__}")
+            return "Could not confirm send", 502
     waba, number, contact, conversation, nonce, text = (
         data.get(key) for key in ("waba", "number", "contact", "conversation", "nonce", "text")
     )
@@ -731,6 +786,9 @@ def process_webhook_message(waba, value, message):
         try:
             managed = read_managed_snapshot(db, phone_number_id, waba, DEMO_PHONE_NUMBER_ID)
             if managed:
+                if MANAGED_ADMIN_ENABLED and process_managed_admin_command(waba, phone_number_id, customer_phone,
+                                                                          message_id, customer_text):
+                    return "EVENT_RECEIVED", 200
                 key, payload = inbox_event(waba, phone_number_id, message_id, "inbound",
                                            customer_phone, occurred_at,
                                            transcript=customer_text if MANAGED_TRANSCRIPTS_ENABLED else None)
@@ -874,12 +932,20 @@ def process_webhook_message(waba, value, message):
             print(f"Could not persist conversation history: {type(exc).__name__}")
 
         # 5. If the bot flagged this for a human, alert the business owner directly
-        if needs_human:
+        if needs_human and managed and MANAGED_ADMIN_ENABLED:
+            try:
+                key, payload = inbox_event(waba, phone_number_id, message_id, "handoff", customer_phone, utc_timestamp())
+                store_event(db, key, payload)
+                if MANAGED_IMMEDIATE_INBOX:
+                    deliver_pending_event(db, key, payload, deliver_managed_event)
+            except Exception as exc:
+                print(f"Managed handoff capture failed: {type(exc).__name__}")
+        elif needs_human:
             alert_owner(phone_number_id, client_data, customer_phone, customer_text, escalation_reason)
 
         # 6. If a real lead/booking just came through, tell the owner who to reach and why
         #    (but only once per conversation, even if the model flags it again later)
-        if lead_captured and not is_lead_already_notified(phone_number_id, customer_phone):
+        if lead_captured and not (managed and MANAGED_ADMIN_ENABLED) and not is_lead_already_notified(phone_number_id, customer_phone):
             notify_new_lead(phone_number_id, client_data, customer_phone, lead_summary)
             mark_lead_notified(phone_number_id, customer_phone)
 
