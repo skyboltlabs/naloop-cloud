@@ -38,10 +38,9 @@ def render_admin_report(command, data):
     )
     chart = daily_chart(data.get("daily", []))
     if command == "status":
-        state = "On" if data.get("aiEnabled") else "Off"
         eligibility = data.get("eligibility", "")
         workspace = f"\n📅 Workspace access: {eligibility.capitalize()}" if eligibility else ""
-        return f"🟢 *{name} · Front desk status*\n\n🤖 Automated replies: {state}{workspace}\n\n{queue}\n\nSend REPORT for activity and totals."
+        return f"🟢 *{name} · Front desk status*\n\n🤖 WhatsApp front desk: Connected{workspace}\n\n{queue}\n\nSend REPORT for activity and totals."
     if command == "stats":
         return "\n\n".join(part for part in (f"📈 *{name} · Activity*", chart, messages, "Send REPORT for the full picture.") if part)
     if command == "summary":
