@@ -1,4 +1,5 @@
 from managed_admin_report import HELP as MANAGED_ADMIN_HELP, render_admin_report
+from plumbing_demo import handle_plumbing_demo
 import os
 import re
 import time
@@ -76,6 +77,8 @@ MANAGED_BRIDGE_ENABLED = os.environ.get("MANAGED_BRIDGE_ENABLED") == "1"
 MANAGED_IMMEDIATE_INBOX = os.environ.get("MANAGED_IMMEDIATE_INBOX") == "1"
 MANAGED_ONLY_PHONE_NUMBER = os.environ.get("MANAGED_ONLY_PHONE_NUMBER", "")
 MANAGED_SHARED_ENABLED = os.environ.get("MANAGED_SHARED_ENABLED") == "1"
+PLUMBING_DEMO_PHONE_ID = os.environ.get("PLUMBING_DEMO_PHONE_ID", "")
+PLUMBING_DEMO_WABA_ID = os.environ.get("PLUMBING_DEMO_WABA_ID", "")
 MANAGED_ADMIN_ENABLED = os.environ.get("MANAGED_ADMIN_ENABLED") == "1"
 MANAGED_HANDOVER_ENABLED = os.environ.get("MANAGED_HANDOVER_ENABLED") == "1"
 MANAGED_TRANSCRIPTS_ENABLED = os.environ.get("MANAGED_TRANSCRIPTS_ENABLED") == "1"
@@ -692,6 +695,8 @@ def process_managed_admin_command(waba, number, contact, message_id, customer_te
     return True
 
 def managed_dashboard_reply(request):
+    if PLUMBING_DEMO_PHONE_ID:
+        return "Unavailable", 403
     secret = os.environ.get("MANAGED_REPLY_SIGNING_SECRET", "")
     if request.method != "POST" or not MANAGED_HANDOVER_ENABLED or len(secret) < 32:
         return "Unavailable", 503
@@ -818,6 +823,13 @@ def process_webhook_message(waba, value, message):
     customer_text = message.get("text", {}).get("body") if isinstance(message.get("text"), dict) else None
     if MANAGED_ONLY_PHONE_NUMBER and phone_number_id != MANAGED_ONLY_PHONE_NUMBER:
         return "EVENT_RECEIVED", 200
+    if PLUMBING_DEMO_PHONE_ID:
+        if phone_number_id != PLUMBING_DEMO_PHONE_ID or waba != PLUMBING_DEMO_WABA_ID:
+            return "EVENT_RECEIVED", 200
+        return handle_plumbing_demo(
+            db, gemini, GEMINI_MODEL, send_whatsapp_message, META_APP_SECRET,
+            phone_number_id, customer_phone, message_id, customer_text,
+        )
     managed = None
     route = None
     if MANAGED_BRIDGE_ENABLED:
