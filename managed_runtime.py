@@ -88,6 +88,17 @@ def store_event(db, key, payload):
         pass
 
 
+def deliver_pending_event(db, key, payload, deliver):
+    try:
+        if deliver(payload.encode()):
+            db.collection("managed_inbox_outbox").document(key).update({
+                "state": "delivered", "payload": firestore.DELETE_FIELD,
+                "finishedAt": firestore.SERVER_TIMESTAMP,
+            }, timeout=5)
+    except Exception:
+        # A scheduled or manual delivery pass can recover the pending event.
+        pass
+
 def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id, contact, lead_summary, reply_text=None, deliver_immediately=False):
     """Capture each post-send event independently, without retrying the WhatsApp send."""
     occurred_at = utc_timestamp()
@@ -115,11 +126,7 @@ def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id
             log_capture("error", "managed_capture_unconfirmed", workspace, kind, key)
         else:
             if deliver_immediately and deliver:
-                try:
-                    deliver(payload.encode())
-                except Exception:
-                    # The pending outbox remains the durable recovery path.
-                    pass
+                deliver_pending_event(db, key, payload, deliver)
 
 
 def log_capture(severity, event, workspace, kind, correlation=None):

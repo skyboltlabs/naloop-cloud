@@ -11,7 +11,7 @@ from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 from google.genai.types import Content, GenerateContentConfig, HttpOptions, Part
 from bridge_worker import inbox_delivery_confirmed, signed_request
-from managed_runtime import InactiveManagedConnection, capture_after_send, inbox_event, store_event, process_webhook_batch, read_managed_snapshot, utc_timestamp
+from managed_runtime import InactiveManagedConnection, capture_after_send, deliver_pending_event, inbox_event, store_event, process_webhook_batch, read_managed_snapshot, utc_timestamp
 
 # How long a customer can go quiet before we treat their next message as a
 # fresh conversation (and let the bot greet again).
@@ -736,10 +736,7 @@ def process_webhook_message(waba, value, message):
                                            transcript=customer_text if MANAGED_TRANSCRIPTS_ENABLED else None)
                 store_event(db, key, payload)
                 if MANAGED_IMMEDIATE_INBOX:
-                    try:
-                        deliver_managed_event(payload.encode())
-                    except Exception:
-                        pass  # The delivery job can recover the pending event.
+                    deliver_pending_event(db, key, payload, deliver_managed_event)
                 if MANAGED_HANDOVER_ENABLED and managed_conversation_mode(waba, phone_number_id, customer_phone) != "ai":
                     return "EVENT_RECEIVED", 200
         except InactiveManagedConnection as exc:
