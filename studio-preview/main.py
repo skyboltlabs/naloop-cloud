@@ -49,12 +49,16 @@ def preview(request):
         data = json.loads(raw)
         contents = data["contents"]
         system = data["systemInstruction"]["parts"][0]["text"]
-        schema = data["generationConfig"]["responseSchema"]
+        generation = data["generationConfig"]
+        schema = generation["responseSchema"]
+        temperature = generation.get("temperature", 0.2)
+        if type(temperature) not in (int, float) or not 0 <= temperature <= 0.7:
+            return "", 422
         if not isinstance(contents, list) or not 1 <= len(contents) <= 9 or not isinstance(system, str):
             return "", 422
         config = GenerateContentConfig(
             system_instruction=system, response_mime_type="application/json",
-            response_schema=schema, temperature=0.2, max_output_tokens=3000,
+            response_schema=schema, temperature=temperature, max_output_tokens=3000,
         )
     except (KeyError, IndexError, TypeError, ValueError, RecursionError):
         return "", 422

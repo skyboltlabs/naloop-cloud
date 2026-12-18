@@ -48,7 +48,7 @@ def read_managed_snapshot(db, number, waba, demo_number):
     return data
 
 
-def inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary=None):
+def inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary=None, transcript=None):
     if not isinstance(provider_id, str) or not 0 < len(provider_id) <= 256:
         raise ValueError("Invalid provider identifier")
     if not re.fullmatch(r"[0-9]{1,20}", contact or ""):
@@ -61,11 +61,20 @@ def inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary=N
     }
     if summary:
         event["lead_summary"] = summary
-    return key, json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    if kind in ("inbound", "outbound") and isinstance(transcript, str):
+        cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", transcript)
+        text = cleaned.encode()[:4096].decode("utf-8", errors="ignore")
+        if text.strip():
+            event["transcript_text"] = text
+    payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode()) > 8192 and "transcript_text" in event:
+        event["transcript_text"] = event["transcript_text"][:1024]
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    return key, payload
 
 
-def enqueue_event(db, waba, number, provider_id, kind, contact, occurred_at, summary=None):
-    key, payload = inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary)
+def enqueue_event(db, waba, number, provider_id, kind, contact, occurred_at, summary=None, transcript=None):
+    key, payload = inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary, transcript)
     store_event(db, key, payload)
 
 
@@ -79,7 +88,7 @@ def store_event(db, key, payload):
         pass
 
 
-def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id, contact, lead_summary):
+def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id, contact, lead_summary, reply_text=None, deliver_immediately=False):
     """Capture each post-send event independently, without retrying the WhatsApp send."""
     occurred_at = utc_timestamp()
     if not sent_id:
@@ -88,7 +97,8 @@ def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id
         if not provider_id or (kind == "lead" and not summary):
             continue
         try:
-            key, payload = inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary)
+            key, payload = inbox_event(waba, number, provider_id, kind, contact, occurred_at, summary,
+                                       reply_text if kind == "outbound" else None)
         except ValueError:
             log_capture("error", "managed_capture_invalid", workspace, kind)
             continue
@@ -103,6 +113,13 @@ def capture_after_send(db, deliver, workspace, waba, number, sent_id, inbound_id
                 # The request may have committed before a timeout. Keep the same identity for review.
                 pass
             log_capture("error", "managed_capture_unconfirmed", workspace, kind, key)
+        else:
+            if deliver_immediately and deliver:
+                try:
+                    deliver(payload.encode())
+                except Exception:
+                    # The pending outbox remains the durable recovery path.
+                    pass
 
 
 def log_capture(severity, event, workspace, kind, correlation=None):

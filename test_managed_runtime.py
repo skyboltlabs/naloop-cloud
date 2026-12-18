@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from google.api_core.exceptions import AlreadyExists
 
-from managed_runtime import InactiveManagedConnection, capture_after_send, enqueue_event, process_webhook_batch, read_managed_snapshot
+from managed_runtime import InactiveManagedConnection, capture_after_send, enqueue_event, inbox_event, process_webhook_batch, read_managed_snapshot
 
 
 class ManagedRuntimeTest(unittest.TestCase):
@@ -86,6 +86,18 @@ class ManagedRuntimeTest(unittest.TestCase):
                            "wamid.reply", "wamid.inbound", "5550100", None)
         deliver.assert_not_called()
         self.ref.create.assert_called_once()
+
+    def test_transcripts_are_bounded_and_stay_out_of_lead_events(self):
+        values = "222", "111", "wamid.fixture"
+        occurred = "2026-12-02T00:00:00Z"
+        key, payload = inbox_event(*values, "inbound", "5550100", occurred,
+                                   transcript="\0" + "😀" * 2000)
+        text = json.loads(payload)["transcript_text"]
+        self.assertEqual(len(text.encode()), 4096)
+        self.assertNotIn("\0", text)
+        self.assertEqual(inbox_event(*values, "inbound", "5550100", occurred)[0], key)
+        _, lead = inbox_event(*values, "lead", "5550100", occurred, "Service enquiry", "Unrelated text")
+        self.assertNotIn("transcript_text", json.loads(lead))
 
     def test_batch_continues_after_retry_and_processes_multiple_entries(self):
         message = Mock(side_effect=[("Retry", 503), ("EVENT_RECEIVED", 200), ("EVENT_RECEIVED", 200)])

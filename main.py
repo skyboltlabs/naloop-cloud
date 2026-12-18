@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import json
 import hashlib
@@ -10,7 +11,7 @@ from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 from google.genai.types import Content, GenerateContentConfig, HttpOptions, Part
 from bridge_worker import inbox_delivery_confirmed, signed_request
-from managed_runtime import InactiveManagedConnection, capture_after_send, enqueue_event, process_webhook_batch, read_managed_snapshot, utc_timestamp
+from managed_runtime import InactiveManagedConnection, capture_after_send, inbox_event, store_event, process_webhook_batch, read_managed_snapshot, utc_timestamp
 
 # How long a customer can go quiet before we treat their next message as a
 # fresh conversation (and let the bot greet again).
@@ -68,6 +69,10 @@ VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN")
 META_APP_SECRET = os.environ.get("META_APP_SECRET")
 MANAGED_BRIDGE_ENABLED = os.environ.get("MANAGED_BRIDGE_ENABLED") == "1"
 # Preserve the current behaviour unless operators explicitly select capture-only mode.
+MANAGED_IMMEDIATE_INBOX = os.environ.get("MANAGED_IMMEDIATE_INBOX") == "1"
+MANAGED_ONLY_PHONE_NUMBER = os.environ.get("MANAGED_ONLY_PHONE_NUMBER", "")
+MANAGED_HANDOVER_ENABLED = os.environ.get("MANAGED_HANDOVER_ENABLED") == "1"
+MANAGED_TRANSCRIPTS_ENABLED = os.environ.get("MANAGED_TRANSCRIPTS_ENABLED") == "1"
 MANAGED_KNOWLEDGE_ENABLED = os.environ.get("MANAGED_KNOWLEDGE_ENABLED", "1") == "1"
 
 # --- Demo mode config ---
@@ -578,7 +583,7 @@ def is_duplicate_message(message_id: str) -> bool:
     return False
 
 
-def send_whatsapp_message(phone_number_id: str, to: str, body: str):
+def send_whatsapp_message(phone_number_id: str, to: str, body: str, timeout=None):
     url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
@@ -590,7 +595,7 @@ def send_whatsapp_message(phone_number_id: str, to: str, body: str):
         "type": "text",
         "text": {"body": body},
     }
-    res = requests.post(url, json=data, headers=headers)
+    res = requests.post(url, json=data, headers=headers, timeout=timeout)
     print(f"Meta API Status Code: {res.status_code}")
     res.raise_for_status()
     try:
@@ -600,8 +605,71 @@ def send_whatsapp_message(phone_number_id: str, to: str, body: str):
         return None  # The accepted response cannot safely be retried.
 
 
+def deliver_managed_event(payload):
+    secret = os.environ.get("FIRESTORE_INBOX_SIGNING_SECRET", "")
+    if len(secret) < 32 or not os.environ.get("BRIDGE_SUPABASE_PROJECT"):
+        return False
+    return inbox_delivery_confirmed(signed_request("firestore-inbox", secret, payload, timeout=3))
+
+
+def managed_conversation_mode(waba, number, contact, conversation=None):
+    result = signed_request("firestore-inbox", os.environ["FIRESTORE_INBOX_SIGNING_SECRET"], {
+        "action": "conversation_mode", "source_waba": waba, "source_number": number,
+        "contact_wa_id": contact, "target_conversation": conversation,
+    }, timeout=4)
+    result.raise_for_status()
+    return result.json()["mode"]
+
+
+def managed_dashboard_reply(request):
+    secret = os.environ.get("MANAGED_REPLY_SIGNING_SECRET", "")
+    if request.method != "POST" or not MANAGED_HANDOVER_ENABLED or len(secret) < 32:
+        return "Unavailable", 503
+    if request.content_length is None or request.content_length > 24000:
+        return "Invalid request", 400
+    body = request.get_data()
+    stamp = request.headers.get("X-Reply-Timestamp", "")
+    signature = request.headers.get("X-Reply-Signature", "")
+    if not re.fullmatch(r"[0-9]{10}", stamp) or abs(time.time() - int(stamp)) > 60:
+        return "Forbidden", 403
+    expected = hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
+    if not signature.isascii() or not hmac.compare_digest(signature, expected):
+        return "Forbidden", 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return "Invalid request", 400
+    waba, number, contact, conversation, nonce, text = (
+        data.get(key) for key in ("waba", "number", "contact", "conversation", "nonce", "text")
+    )
+    if (not all(isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) for value in (waba, number, contact))
+        or not all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value)
+                   for value in (conversation, nonce))
+        or not isinstance(text, str) or not text.strip() or len(text.encode()) > 4096 or "\0" in text
+        or number == DEMO_PHONE_NUMBER_ID):
+        return "Invalid request", 400
+    try:
+        if MANAGED_ONLY_PHONE_NUMBER and number != MANAGED_ONLY_PHONE_NUMBER:
+            return "Unavailable", 403
+        mode = managed_conversation_mode(waba, number, contact, conversation)
+        if mode == "window_closed":
+            return "WhatsApp reply window closed", 422
+        if mode != "human":
+            return "Take over the conversation before replying", 409
+        if is_duplicate_message("dashboard-" + nonce):
+            return "Reply already attempted", 409
+        provider_id = send_whatsapp_message(number, contact, text, timeout=8)
+        if not provider_id:
+            return "Send outcome unknown", 502
+        return {"providerId": provider_id}, 200
+    except Exception as exc:
+        print(f"Managed dashboard reply failed: {type(exc).__name__}")
+        return "Could not confirm send", 502
+
+
 @functions_framework.http
 def whatsapp_webhook(request):
+    if request.path == "/managed-reply":
+        return managed_dashboard_reply(request)
     if request.method == "GET":
         mode = request.args.get("hub.mode")
         token = request.args.get("hub.verify_token")
@@ -656,19 +724,33 @@ def process_webhook_message(waba, value, message):
         print("Webhook message skipped: invalid timestamp")
         return "EVENT_RECEIVED", 200
     customer_text = message.get("text", {}).get("body") if isinstance(message.get("text"), dict) else None
+    if MANAGED_ONLY_PHONE_NUMBER and phone_number_id != MANAGED_ONLY_PHONE_NUMBER:
+        return "EVENT_RECEIVED", 200
     managed = None
     if MANAGED_BRIDGE_ENABLED:
         try:
             managed = read_managed_snapshot(db, phone_number_id, waba, DEMO_PHONE_NUMBER_ID)
             if managed:
-                enqueue_event(db, waba, phone_number_id, message_id, "inbound",
-                              customer_phone, occurred_at)
+                key, payload = inbox_event(waba, phone_number_id, message_id, "inbound",
+                                           customer_phone, occurred_at,
+                                           transcript=customer_text if MANAGED_TRANSCRIPTS_ENABLED else None)
+                store_event(db, key, payload)
+                if MANAGED_IMMEDIATE_INBOX:
+                    try:
+                        deliver_managed_event(payload.encode())
+                    except Exception:
+                        pass  # The delivery job can recover the pending event.
+                if MANAGED_HANDOVER_ENABLED and managed_conversation_mode(waba, phone_number_id, customer_phone) != "ai":
+                    return "EVENT_RECEIVED", 200
         except InactiveManagedConnection as exc:
             print(f"Managed message skipped: {exc}")
             return "EVENT_RECEIVED", 200
         except Exception as exc:
             print(f"Managed inbound event remains unacknowledged: {type(exc).__name__}")
             return "Retry", 503
+
+    if MANAGED_ONLY_PHONE_NUMBER and not managed:
+        return "EVENT_RECEIVED", 200
 
     # Guard against Meta retrying the same webhook delivery
     if message_id and is_duplicate_message(message_id):
@@ -769,6 +851,8 @@ def process_webhook_message(waba, value, message):
         # 3. Post reply back to Meta's API
         if managed:
             try:
+                if MANAGED_HANDOVER_ENABLED and managed_conversation_mode(waba, phone_number_id, customer_phone) != "ai":
+                    return "EVENT_RECEIVED", 200
                 if read_managed_snapshot(db, phone_number_id, waba, DEMO_PHONE_NUMBER_ID) != managed:
                     return "EVENT_RECEIVED", 200
             except InactiveManagedConnection as exc:
@@ -780,16 +864,11 @@ def process_webhook_message(waba, value, message):
         reply_attempted = True
         sent_id = send_whatsapp_message(phone_number_id, customer_phone, bot_reply)
         if managed:
-            inbox_secret = os.environ.get("FIRESTORE_INBOX_SIGNING_SECRET", "")
-            deliver = None
-            if len(inbox_secret) >= 32 and os.environ.get("BRIDGE_SUPABASE_PROJECT"):
-                def deliver(payload):
-                    return inbox_delivery_confirmed(
-                        signed_request("firestore-inbox", inbox_secret, payload, timeout=3)
-                    )
             summary = lead_summary.strip()[:1000] if lead_captured and isinstance(lead_summary, str) else None
-            capture_after_send(db, deliver, managed["businessId"], waba, phone_number_id,
-                               sent_id, message_id, customer_phone, summary)
+            capture_after_send(db, deliver_managed_event, managed["businessId"], waba, phone_number_id,
+                               sent_id, message_id, customer_phone, summary,
+                               reply_text=bot_reply if MANAGED_TRANSCRIPTS_ENABLED else None,
+                               deliver_immediately=MANAGED_IMMEDIATE_INBOX)
 
         # 4. Persist this turn so the next message continues the same conversation
         try:
