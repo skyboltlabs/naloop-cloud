@@ -1,3 +1,4 @@
+from managed_admin_report import HELP as MANAGED_ADMIN_HELP, render_admin_report
 import os
 import re
 import time
@@ -649,10 +650,9 @@ def process_managed_admin_command(waba, number, contact, message_id, customer_te
     if admin.get("verified"):
         text = "Your Naloop admin number is verified. Send STATUS for a workspace summary or ADMIN HELP for commands."
     elif admin.get("help"):
-        text = "Naloop admin commands: STATUS, REPORT, STATS or SUMMARY for workspace counts. ADMIN HELP shows this list."
+        text = MANAGED_ADMIN_HELP
     else:
-        text = (f"Naloop workspace summary\nChats: {admin['conversations']}\nMessages: {admin['messages']}\n"
-                f"Leads: {admin['leads']}\nAwaiting a human: {admin['awaitingHuman']}")
+        text = render_admin_report(command_text, admin)
     try:
         send_whatsapp_message(number, contact, text, timeout=8)
     except Exception as exc:
