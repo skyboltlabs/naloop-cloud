@@ -4,14 +4,11 @@ import os
 import re
 import time
 import json
-import base64
 import hashlib
 import hmac
 import functions_framework
 import requests
 from google import genai
-from google.auth import default as google_credentials
-from google.auth.transport.requests import AuthorizedSession
 from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore
 from google.genai.types import Content, GenerateContentConfig, HttpOptions, Part
@@ -77,6 +74,7 @@ MANAGED_BRIDGE_ENABLED = os.environ.get("MANAGED_BRIDGE_ENABLED") == "1"
 MANAGED_IMMEDIATE_INBOX = os.environ.get("MANAGED_IMMEDIATE_INBOX") == "1"
 MANAGED_ONLY_PHONE_NUMBER = os.environ.get("MANAGED_ONLY_PHONE_NUMBER", "")
 MANAGED_SHARED_ENABLED = os.environ.get("MANAGED_SHARED_ENABLED") == "1"
+PUBLIC_DEMO_PHONE_ID = os.environ.get("PUBLIC_DEMO_PHONE_ID", "1627275390459441")
 PLUMBING_DEMO_PHONE_ID = os.environ.get("PLUMBING_DEMO_PHONE_ID", "")
 PLUMBING_DEMO_WABA_ID = os.environ.get("PLUMBING_DEMO_WABA_ID", "")
 MANAGED_ADMIN_ENABLED = os.environ.get("MANAGED_ADMIN_ENABLED") == "1"
@@ -563,7 +561,7 @@ def alert_owner(phone_number_id: str, client_data: dict, customer_phone: str, cu
 
 
 def shared_route(waba, number, sender=None, allow_admin=False):
-    if (number == DEMO_PHONE_NUMBER_ID or not all(
+    if (number in (DEMO_PHONE_NUMBER_ID, PUBLIC_DEMO_PHONE_ID) or not all(
         isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value) for value in (waba, number)
     )):
         return None
@@ -577,22 +575,6 @@ def shared_route(waba, number, sender=None, allow_admin=False):
     return None
 
 
-def whatsapp_token(number):
-    if not MANAGED_SHARED_ENABLED:
-        return WHATSAPP_TOKEN
-    if number == DEMO_PHONE_NUMBER_ID or not re.fullmatch(r"[0-9]{1,20}", number):
-        raise InactiveManagedConnection("invalid_shared_sender")
-    project = os.environ["GCP_PROJECT"]
-    credentials, _ = google_credentials(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-    with AuthorizedSession(credentials) as session:
-        result = session.get(
-            f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/naloop-wa-token-{number}/versions/latest:access",
-            timeout=5,
-        )
-        result.raise_for_status()
-        return base64.b64decode(result.json()["payload"]["data"], validate=True).decode().strip()
-
-
 def show_typing(phone_number_id: str, message_id: str):
     """Mark the incoming message as read and show a typing bubble while we prepare a reply."""
     url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
@@ -603,7 +585,7 @@ def show_typing(phone_number_id: str, message_id: str):
         "typing_indicator": {"type": "text"},
     }
     try:
-        headers = {"Authorization": f"Bearer {whatsapp_token(phone_number_id)}"}
+        headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
         requests.post(url, json=data, headers=headers, timeout=5)
     except Exception as e:
         # Non-critical — never let a typing indicator failure block the actual reply
@@ -623,7 +605,7 @@ def is_duplicate_message(message_id: str) -> bool:
 def send_whatsapp_message(phone_number_id: str, to: str, body: str, timeout=None):
     url = f"https://graph.facebook.com/v20.0/{phone_number_id}/messages"
     headers = {
-        "Authorization": f"Bearer {whatsapp_token(phone_number_id)}",
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
         "Content-Type": "application/json",
     }
     data = {
@@ -694,6 +676,83 @@ def process_managed_admin_command(waba, number, contact, message_id, customer_te
         print(f"Managed admin reply not confirmed: {type(exc).__name__}")
     return True
 
+def verify_managed_connection(data):
+    waba, number = data.get("waba"), data.get("number")
+    display_phone = data.get("displayPhone")
+    app_id = os.environ.get("WHATSAPP_META_APP_ID")
+    callback = os.environ.get("WHATSAPP_DEFAULT_CALLBACK", "").rstrip("/")
+    if not MANAGED_SHARED_ENABLED or not app_id or not callback:
+        return "Verification unavailable", 503
+    if number in (DEMO_PHONE_NUMBER_ID, PUBLIC_DEMO_PHONE_ID) or not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value)
+        for value in (waba, number, display_phone)
+    ):
+        return "Invalid asset", 422
+
+    base = "https://graph.facebook.com/v27.0/"
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    try:
+        with requests.Session() as client:
+            client.headers.update(headers)
+            cursor = None
+            for _ in range(10):
+                params = {"fields": "id,display_phone_number", "limit": 100}
+                if cursor:
+                    params["after"] = cursor
+                response = client.get(base + waba + "/phone_numbers", params=params, timeout=5, allow_redirects=False)
+                response.raise_for_status()
+                page = response.json()
+                match = next((item for item in page["data"] if item.get("id") == number), None)
+                if match:
+                    if normalize_phone(match.get("display_phone_number", "")) != display_phone:
+                        return "Number does not match the setup request", 422
+                    break
+                paging = page.get("paging", {})
+                cursor = paging.get("cursors", {}).get("after")
+                if not paging.get("next") or not cursor:
+                    return "Number not authorised", 422
+            else:
+                return "Verification unavailable", 503
+
+            phone = client.get(base + number, params={"fields": "webhook_configuration"},
+                               timeout=5, allow_redirects=False)
+            phone.raise_for_status()
+            routing = phone.json().get("webhook_configuration", {})
+            if any(value and value.rstrip("/") != callback for value in (
+                routing.get("phone_number"), routing.get("whatsapp_business_account")
+            )):
+                return "Existing webhook override requires review", 422
+            app_callback = routing.get("application")
+            if app_callback and app_callback.rstrip("/") != callback:
+                return "App default webhook could not be verified", 422
+
+            subscription_url = base + waba + "/subscribed_apps"
+            subscriptions = client.get(subscription_url, timeout=5, allow_redirects=False)
+            subscriptions.raise_for_status()
+            subscribed = subscriptions.json()
+            current = next((item for item in subscribed["data"]
+                            if str(item.get("whatsapp_business_api_data", {}).get("id", "")) == app_id), None)
+            if current:
+                existing = current.get("override_callback_uri", "")
+                if existing and existing.rstrip("/") != callback:
+                    return "Existing webhook override requires review", 422
+            else:
+                if subscribed.get("paging", {}).get("next"):
+                    return "Subscription requires review", 422
+                # Meta applies this call to the app associated with this credential.
+                subscription = client.post(subscription_url, timeout=5, allow_redirects=False)
+                subscription.raise_for_status()
+                if subscription.json().get("success") is not True:
+                    return "Subscription could not be verified", 422
+            return {"verified": True}, 200
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code in (400, 401, 403, 404):
+            return "Number or account not authorised", 422
+    except Exception as exc:
+        print(f"Managed WhatsApp asset verification failed: {type(exc).__name__}")
+    return "Verification unavailable", 503
+
+
 def managed_dashboard_reply(request):
     if PLUMBING_DEMO_PHONE_ID:
         return "Unavailable", 403
@@ -713,6 +772,8 @@ def managed_dashboard_reply(request):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return "Invalid request", 400
+    if data.get("action") == "verify_connection":
+        return verify_managed_connection(data)
     if data.get("action") == "owner_alert":
         number, contact, nonce, kind = (data.get(key) for key in ("number", "contact", "nonce", "alert_kind"))
         if (not MANAGED_ADMIN_ENABLED or (not MANAGED_SHARED_ENABLED and
@@ -832,14 +893,17 @@ def process_webhook_message(waba, value, message):
         )
     managed = None
     route = None
+    shared_customer = MANAGED_SHARED_ENABLED and phone_number_id != DEMO_PHONE_NUMBER_ID
+    if shared_customer and phone_number_id == PUBLIC_DEMO_PHONE_ID:
+        return "EVENT_RECEIVED", 200
     if MANAGED_BRIDGE_ENABLED:
         try:
-            if MANAGED_SHARED_ENABLED:
+            if shared_customer:
                 route = shared_route(waba, phone_number_id, customer_phone, allow_admin=True)
                 if not route:
                     return "EVENT_RECEIVED", 200
             managed = read_managed_snapshot(db, phone_number_id, waba, DEMO_PHONE_NUMBER_ID)
-            if MANAGED_SHARED_ENABLED and (not managed or managed["businessId"] != route["workspace"]):
+            if shared_customer and (not managed or managed["businessId"] != route["workspace"]):
                 return "EVENT_RECEIVED", 200
             if managed:
                 if MANAGED_ADMIN_ENABLED and process_managed_admin_command(waba, phone_number_id, customer_phone,
@@ -862,7 +926,7 @@ def process_webhook_message(waba, value, message):
             print(f"Managed inbound event remains unacknowledged: {type(exc).__name__}")
             return "Retry", 503
 
-    if (MANAGED_ONLY_PHONE_NUMBER or MANAGED_SHARED_ENABLED) and not managed:
+    if (MANAGED_ONLY_PHONE_NUMBER or shared_customer) and not managed:
         return "EVENT_RECEIVED", 200
 
     # Guard against Meta retrying the same webhook delivery
@@ -903,7 +967,7 @@ def process_webhook_message(waba, value, message):
         maybe_expire_demo_lock(phone_number_id)
 
     # 1. Look up which client owns this number and get their model
-    if MANAGED_SHARED_ENABLED:
+    if shared_customer:
         client_data = {}
         model = ESCALATION_SCHEMA.model_copy(update={"system_instruction": build_system_prompt(client_data)})
     else:
@@ -917,7 +981,7 @@ def process_webhook_message(waba, value, message):
     is_owner = normalize_phone(customer_phone) == normalize_phone(
         client_data.get("escalation_contact", "")
     )
-    if not MANAGED_SHARED_ENABLED and is_owner and customer_text.strip().lower() in ("report", "stats", "summary"):
+    if not shared_customer and is_owner and customer_text.strip().lower() in ("report", "stats", "summary"):
         summary = get_stats_summary(client_data, phone_number_id)
         send_whatsapp_message(phone_number_id, customer_phone, summary)
         return "EVENT_RECEIVED", 200
